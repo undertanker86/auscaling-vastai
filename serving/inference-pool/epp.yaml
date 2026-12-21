@@ -50,6 +50,8 @@ spec:
     metadata:
       labels: { app: llama31-8b-epp, app.kubernetes.io/part-of: llm-serving }
     spec:
+      # Đường vào của request ở control-plane (node-1): node-2 mất kết nối thì node-1 vẫn phục vụ được
+      nodeSelector: { node-role.kubernetes.io/control-plane: "true" }
       serviceAccountName: llama31-8b-epp
       # Bằng grace period dài nhất của pod trong pool (vLLM 120s) + đệm
       terminationGracePeriodSeconds: 130

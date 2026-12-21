@@ -17,6 +17,10 @@ spec:
       envoyService:
         type: ClusterIP
         name: llm-gateway-envoy # tên cố định cho cloudflared và port-forward (mặc định có hậu tố hash)
+      # Envoy là cửa vào của mọi request: đặt ở control-plane (node-1) cùng cloudflared, EPP, Redis
+      envoyDeployment:
+        pod:
+          nodeSelector: { node-role.kubernetes.io/control-plane: "true" }
   # Access log JSON ra stdout: ai, model nào, kết quả, bao nhiêu token. Không ghi body hay key.
   telemetry:
     accessLog:

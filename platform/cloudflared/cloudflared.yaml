@@ -20,6 +20,8 @@ spec:
     metadata:
       labels: { app: cloudflared }
     spec:
+      # Đường vào của request ở control-plane (node-1): node-2 mất kết nối thì node-1 vẫn phục vụ được
+      nodeSelector: { node-role.kubernetes.io/control-plane: "true" }
       containers:
         - name: cloudflared
           image: cloudflare/cloudflared:2026.10.2

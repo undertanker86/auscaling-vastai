@@ -39,6 +39,8 @@ prometheus:
               storage: 20Gi
 
 grafana:
+  # Cùng node với Prometheus (node-1): node-2 mất kết nối vẫn xem được dashboard
+  nodeSelector: { node-role.kubernetes.io/control-plane: "true" }
   service:
     type: ClusterIP
   ingress:

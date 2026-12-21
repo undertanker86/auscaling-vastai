@@ -34,8 +34,10 @@ spec:
       metadata:
         serverAddress: http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090
         query: sum(llm_serving:vllm_concurrency:sum{namespace="llm-serving", model_name="llama31-8b"}) or vector(0)
-        # SLO TTFT p95 ≤ 2s, TPOT p95 ≤ 100ms: 1 replica giữ ~8,5 request đồng thời, target floor(0,75 × 8,5) = 6
-        threshold: "6"
+        # SLO TTFT p95 ≤ 2s, TPOT p95 ≤ 100ms. RTX 5060 Ti (VastAI, bench 2026-12-21): đạt SLO tới 2,5 req/s nhưng
+        # sát điểm gãy (KV 92%); lấy mức an toàn 2,0 req/s: C = 1,95 × 6,99 s ≈ 13,6, × 0,75 ≈ 10.
+        # Cold start ~5 phút nên không dùng 22 (= 0,75 × C ở 2,5 req/s). RTX 3060 ở nhà dùng 6.
+        threshold: "10"
     # Ít request nhưng prompt dài vẫn có thể làm đầy KV cache
     - type: prometheus
       name: kvcache
