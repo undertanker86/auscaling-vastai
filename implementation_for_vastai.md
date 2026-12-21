@@ -567,16 +567,35 @@ Kiểm tra vị trí pod sau khi deploy:
   - Lưu ý: `kubectl port-forward` mở trước lúc pod Envoy bị thay sẽ bám vào pod cũ và chết. Mở lại port-forward là được.
   - Chưa ghim: Envoy Gateway controller, KEDA admission webhook, CoreDNS (k3s quản lý). Chúng không nằm trên đường đi của request: đứt node-2 chỉ ảnh hưởng tới việc đổi cấu hình, không ảnh hưởng tới request đang phục vụ.
 
-### 5.10 Chưa kiểm chứng được
+### 5.10 Lần thử đứt mạng đầu tiên (2026-12-21, chưa đạt mục tiêu)
 
-1. **Phản ứng khi đứt mạng hoặc mất node-2:** đường vào đã ghim về node-1, nhưng chưa gây lỗi chủ động để kiểm chứng (xem 5.8 và 5.9).
-2. **Soak nhiều giờ:** mới chạy 30 phút.
+Mục tiêu: cắt Tailscale của node-2 **trong lúc có tải** (60 giây, rồi 6 phút) để xem node-1 có tự gánh request không. Script: `loadtest/scenarios/fault-tailscale.sh` (bản đã sửa). Kết quả ở `loadtest/results/2026-12-21-fault/1240/` (chỉ lưu ở máy điều khiển, thư mục `loadtest/results/` không đưa lên git).
+
+- **Lỗi script:** bản đầu dùng `cd … && nohup … &` nên lệnh SSH khởi động soak đợi tới lúc soak chạy xong. Vì vậy soak (12:40–13:20 UTC) chạy trước, còn hai lần cắt (13:23–13:24 và 13:28–13:34) diễn ra lúc **không có tải**. Bản trong repo đã sửa: chỉ nền hoá lệnh `nohup` trong `{ … & }`.
+- **Phần soak (thành thêm một soak 40 phút, CONC 12, ngưỡng 10):** 9.225 request, 1 lỗi 503 `upstream connect error` lúc 12:52:01. Thời điểm này nhiều khả năng trùng lúc replica 2 vào hoặc ra khỏi pool, nhưng chưa kiểm tra. TTFT p50 0,51 s, p95 1,29 s. 0 restart, Tailscale không mất gói nào (ping trung bình 1,9 ms).
+- **Phần cắt mạng khi không có tải:** lần cắt 6 phút bắt đầu 13:28:07. Khoảng 5 phút sau thì `TaintManagerEviction` đánh dấu xoá các pod ở node-2, gồm vLLM replica 2, envoy-gateway controller, cert-manager, prometheus-operator và kube-state-metrics. Nối mạng lại lúc 13:34:07, node-2 Ready lại khoảng 13:34. Luật DROP gỡ sạch.
+- **Chưa đo được:** số request lỗi trong lúc cắt, thời gian EPP bỏ pod ở node-2 ra khỏi pool, và thời gian replica 2 khởi động lại sau khi bị đuổi.
+
+**Ổ đĩa node-1 đã lên 85% (còn trống 11,08 GiB / 72,5 GiB)** sau khi Open WebUI chuyển sang node-1 (image 1,6 GB, giải nén khoảng 4 GB). Kubelet báo `ImageGCFailed` và `FreeDiskSpaceFailed` vì mọi image đều đang được dùng. Mặc định, kubelet đuổi pod khi `imagefs.available` dưới 15%, nghĩa là chỉ còn khoảng 200 MB. Chưa kiểm tra xem cấu hình kubelet của k3s có đổi mức này không. Đã xoá image không dùng, apt cache và journal nhưng không lấy lại được bao nhiêu. **Trước lần chạy sau phải xử lý một trong hai cách:**
+- xoá phần mềm đi kèm template VastAI không dùng tới: `/opt/blender-5.0.0-linux-x64` (1,2 GB) và `/opt/wine-staging` (1,5 GB). Không xoá `/opt/selkies-gstreamer` vì đó là desktop từ xa;
+- hoặc hạ `eviction-hard` của kubelet trong cấu hình k3s (phải restart k3s).
+
+Chạy lại (từ máy điều khiển, sau khi đã xử lý ổ đĩa):
+```bash
+SSH1="ssh -p <ssh_port_1> root@<ip_public>" SSH2="ssh -p <ssh_port_2> root@<ip_public>" \
+  bash loadtest/scenarios/fault-tailscale.sh
+```
+
+### 5.11 Chưa kiểm chứng được
+
+1. **Phản ứng khi đứt mạng trong lúc có tải:** đường vào đã ghim về node-1, nhưng lần thử đầu cắt mạng lúc không có tải (xem 5.10).
+2. **Soak nhiều giờ:** mới chạy 30 phút và 40 phút.
 3. **Kịch bản S3–S6:** chưa chạy (giảm replica khi hết tải, dao động quanh ngưỡng, stream dài lúc giảm replica, tắt Prometheus).
 4. **EPP so với ClusterIP:** chưa chạy inference-perf.
 5. **Ngưỡng 10:** đã áp dụng, chưa chạy S2/S4 với ngưỡng mới (S2 với ngưỡng 10 sẽ giữ 15 request đồng thời).
 6. **Rút ngắn cold start:** chưa thử giảm số kích thước CUDA graph cần capture.
 
-Thứ tự nên làm: (1) gây lỗi Tailscale/node-2 trong lúc soak; (2) chạy S2, S4 với ngưỡng 10; (3) thử rút ngắn cold start.
+Thứ tự nên làm: (0) xử lý ổ đĩa node-1; (1) chạy lại `fault-tailscale.sh`; (2) chạy S2, S4 với ngưỡng 10; (3) thử rút ngắn cold start.
 
 ## 6. Kiểm tra nhanh trạng thái cụm
 
