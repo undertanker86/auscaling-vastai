@@ -77,7 +77,7 @@ spec:
       # Kubelet pull một lần mỗi node rồi giữ trong containerd; đổi model = đổi digest
       - name: model
         image:
-          reference: 100.108.99.80:30500/models/llama31-8b@sha256:fac62d62a14e941dd6b1c75c2605396feead233faff69796b63fe9afcfd4a3bf
+          reference: 100.108.99.80:30500/models/llama31-8b@sha256:c7d32c7a93559e30bd6daebcc2977b54aa4996ca206f1c327f6be75caf8e8210
           pullPolicy: IfNotPresent
       # Mỗi node tự sinh cache ở lần khởi động đầu; xoá thư mục này là về cold start không cache
       - name: vllm-cache

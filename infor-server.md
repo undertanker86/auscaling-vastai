@@ -64,9 +64,12 @@ Băng thông thấp vì traffic phải đi ra NAT của host rồi quay ngược
 | `loadtest/inference-perf/job.yaml`, `run.sh` | `nodeSelector` `s12gbn3-system-product-name` | `llm-node-1` |
 | `infra/node/registries.yaml.example` | `192.168.1.147:30500` | `100.108.99.80:30500` |
 | `serving/models/package-model.sh` | `PULL_HOST` mặc định `192.168.1.147:30500` | `100.108.99.80:30500` |
-| `serving/kserve/models/llama31-8b/inferenceservice.yaml` | `192.168.1.147:30500/...@sha256:fac62d...` | `100.108.99.80:30500/...@sha256:fac62d...` |
+| `serving/kserve/models/llama31-8b/inferenceservice.yaml` | `192.168.1.147:30500/...@sha256:fac62d...` | `100.108.99.80:30500/...@sha256:c7d32c...` |
+| `platform/loki/values.yaml` | ghi chú chart `grafana/loki` | chart nằm ở repo `grafana-community` |
 
-Digest `fac62d...` là của registry ở nhà. Sau khi chạy `package-model.sh` trên cụm mới, phải **thay bằng digest mới** mà script in ra. Build lại có thể ra digest khác dù nội dung model giống hệt.
+Digest `c7d32c...` là image model đã đóng gói trên cụm VastAI (2026-12-21). Nếu đóng gói lại, phải thay bằng digest mới mà `package-model.sh` in ra: build lại có thể ra digest khác dù nội dung model giống hệt.
+
+Chi tiết quá trình cài và các lưu ý: [implementation_for_vastai.md](implementation_for_vastai.md).
 
 ## 5. Thứ tự triển khai
 

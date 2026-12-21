@@ -1,4 +1,6 @@
-# Chart loki 20.0.1
+# Chart loki 20.0.1, repo grafana-community (repo grafana không còn bản này):
+#   helm repo add grafana-community https://grafana-community.github.io/helm-charts
+#   helm upgrade --install loki grafana-community/loki --version 20.0.1 -n monitoring -f platform/loki/values.yaml
 backend:
   replicas: 0
 chunksCache:
