@@ -364,7 +364,115 @@ Template **Ubuntu Desktop (VM)** chạy Xorg, kwin và plasmashell, chiếm kho�
 - **Stop:** ổ đĩa giữ nguyên (image, PVC, cache). Khi start lại, IP Tailscale vẫn giữ, nhưng port SSH của VastAI có thể đổi.
 - **Destroy:** mất toàn bộ cụm. Trước khi destroy, sao lưu `/root/llm-keys`, các Secret và kết quả loadtest, rồi xóa hai máy khỏi Tailscale admin.
 
-## 5. Kiểm tra nhanh trạng thái cụm
+## 5. Phân tích kết quả đã thử
+
+Số liệu lấy từ metric vLLM (Prometheus), access log của Envoy (Loki), kube-state-metrics và các lệnh đo trực tiếp. Tất cả đo ngày 2026-12-21.
+
+### 5.1 Mạng
+
+| Phép đo | Kết quả | Nhận xét |
+|---|---|---|
+| `tailscale ping` node-1 → node-2 | direct, ~3 ms | Không đi qua relay DERP |
+| `ping` qua Tailscale | trung bình 10,8 ms, có lúc 44 ms, 0% mất gói | Có jitter nhưng không mất gói |
+| Pod ↔ pod (flannel trên Tailscale) | ~3,3 ms | Overlay chồng overlay nhưng độ trễ vẫn thấp |
+| Băng thông TCP 1 GB | **51 Mbps** | Là điểm nghẽn duy nhất của mạng |
+| Pull image model 4,9 GB | node-1: 50 s / node-2: **10 phút 35 s** (~62 Mbps) | Khớp với 51 Mbps đo trực tiếp |
+| Pull image vLLM 9 GB từ Docker Hub (node-2) | 3 phút 28 s (~350 Mbps) | Internet nhanh gấp ~7 lần đường giữa 2 node |
+
+Kết luận: giữa hai node, **độ trễ thì tốt nhưng băng thông thấp**. Với serving thì không sao, vì mỗi request chỉ vài KB. Băng thông chỉ ảnh hưởng tới việc chuyển dữ liệu lớn, cụ thể là image model. Nếu sau này đổi model thường xuyên, nên để mỗi node tự pull từ một registry trên internet thay vì pull từ registry trong cụm.
+
+### 5.2 Smoke test (1 replica)
+
+| Kiểm tra | Kết quả | Độ trễ tại gateway |
+|---|---|---|
+| `/v1/models` | PASS | — |
+| Stream, 32 token | PASS, 34 chunk + `[DONE]` | 538 ms (45 token vào, 32 token ra) |
+| Model sai tên | PASS, 404 | 2 ms: gateway từ chối luôn, không gọi xuống vLLM |
+| Thiếu API key | PASS, 401 | Gateway từ chối ở SecurityPolicy |
+
+Cả bốn lớp của gateway đều hoạt động đúng: xác thực, định tuyến theo model, EPP và backend security policy (gắn `vllm-api-key`).
+
+### 5.3 Đợt 16 request song song (2 replica)
+
+16 request được gửi cùng lúc qua gateway. Mỗi request có 51 token đầu vào và `max_tokens` 64.
+
+**Độ trễ tại gateway** (access log Envoy):
+
+| | Giá trị |
+|---|---|
+| Request thành công | 16/16 (HTTP 200) |
+| Thời gian từ đầu đến cuối | min 662 ms / p50 969 ms / max 1.007 ms |
+| Token sinh ra | 29–64 token mỗi request. Request nào chạm 64 token thì mất ~1 s, request ngắn mất ~0,7 s |
+
+**Bên trong vLLM** (giá trị trung bình mỗi request, tính từ `_sum/_count`):
+
+| | node-1 (pod `4l24g`) | node-2 (pod `jt4r8`) |
+|---|---|---|
+| Số request (gồm 1 của smoke test) | 5 | 12 |
+| TTFT | 127 ms | 147 ms |
+| Prefill | 40 ms | 96 ms |
+| TPOT (thời gian mỗi token) | 12 ms | 13 ms |
+| Decode | 687 ms | 644 ms |
+| Thời gian chờ trong hàng đợi | 0 | 0 |
+| End-to-end | 813 ms | 791 ms |
+| Tỉ lệ trúng prefix cache | 45% | 57,5% |
+
+Nhận xét:
+
+- **Overhead của gateway rất nhỏ.** Trung bình mỗi request mất ~859 ms đo tại gateway và ~798 ms đo trong vLLM. Phần chênh ~60 ms gồm xác thực key, rate limit qua Redis, gọi EPP, và đường Tailscale với các request sang node-2.
+- **Đi qua Tailscale không làm chậm đáng kể.** Request ở node-2 có TTFT chỉ cao hơn node-1 khoảng 20 ms. Phần prefill cao hơn ở node-2 là do node-2 xử lý 12 request cùng lúc, còn node-1 chỉ có 4.
+- **GPU còn rất dư tải.** Node-2 chạy 12 request đồng thời mà TPOT vẫn chỉ 13 ms và hàng đợi bằng 0. Để so sánh, ở nhà RTX 3060 có TPOT p50 19 ms khi tải chỉ 0,5 req/s. Hai phép đo không cùng điều kiện, nhưng có thể thấy RTX 5060 Ti decode nhanh hơn rõ rệt.
+- **EPP chia lệch 4 : 12 là đúng thiết kế, không phải lỗi.** Cả 16 prompt dùng chung chat template và cùng mở đầu bằng "Viết một câu về số…". Scorer prefix cache của EPP ưu tiên gửi sang pod đã có sẵn prefix đó (node-2 trúng cache 57,5%). Đây chính là hành vi giúp kịch bản `shared-prefix-high` trong [serving/inference-pool/README.md](serving/inference-pool/README.md) đạt goodput 100%. Nếu prompt khác nhau hoàn toàn, request sẽ được chia đều hơn.
+
+### 5.4 Autoscaling
+
+Mốc thời gian lấy từ kube-state-metrics, giờ UTC:
+
+| Thời điểm | Sự kiện |
+|---|---|
+| 09:41:54 | HPA desired = 1, pod đầu tiên bắt đầu (pull image vLLM lần đầu) |
+| 09:51:39 | Replica 1 Ready, sau ~10 phút: pull image + 250 s khởi tạo engine |
+| 09:55:39 | Tạm đặt `minReplicaCount: 2`, desired = 2 |
+| ~10:00:50 | Replica 2 Ready trên node-2, sau **~5 phút 15 s** |
+| 10:08:09 | Sau khi trả lại `min=1`: desired = 1, replica 2 bị tắt |
+
+Nhận xét:
+
+- **Việc scale lên là ép bằng tay, chưa phải do tải.** Đợt 16 request chỉ kéo dài khoảng 1 giây, nằm gọn giữa hai lần Prometheus scrape (15 s), nên `num_requests_running` và `kv_cache_usage_perc` ghi nhận được vẫn là 0. Trigger concurrency (> 6) và KV cache (> 0,8) **chưa được thử bằng tải thật**.
+- **Chuỗi KEDA → HPA → Deployment chạy đúng**: ScaledObject `Ready=True`, HPA đọc được cả hai metric (`0/6 (avg)`, `0/800m`), và việc giảm replica diễn ra theo chính sách.
+- **Thời gian scale lên ~5 phút là điểm yếu lớn nhất** (ở nhà là 59–81 s). Trong đó ~250 s là khởi tạo engine vLLM, mà phần lớn là hai lần capture CUDA graph, mỗi lần 100–110 s. Theo kịch bản S2 ở nhà, KEDA quyết định scale sau khoảng 46 s. Nên trên cụm này, khi tải tăng đột ngột sẽ có **~6 phút** chỉ 1 replica gánh toàn bộ tải.
+
+### 5.5 Sức chứa
+
+| | RTX 3060 (ở nhà) | RTX 5060 Ti (VastAI) |
+|---|---|---|
+| VRAM vLLM dùng (`0.80`) | ~9,6 GB | ~12,7 GB |
+| Weights | ~5,4 GB | 5,39 GiB |
+| KV cache | — | **5,36 GiB = 43.872 token** |
+| Số request 16k token chạy cùng lúc | — | 2,68 |
+| Mức chịu tải đạt SLO (1 replica) | 1,0 req/s, C max ≈ 8,5 | **chưa đo** |
+
+KV cache 43.872 token tương đương khoảng 57 request cỡ 768 token (512 vào + 256 ra, như bài đo ở nhà). Vì vậy ở tải thông thường, giới hạn sẽ nằm ở tốc độ tính toán chứ không phải bộ nhớ. Chỉ với prompt rất dài thì trigger KV cache > 0,8 mới bật trước trigger concurrency.
+
+### 5.6 Thời gian các thao tác
+
+| Thao tác | Ở nhà | VastAI | Nguyên nhân |
+|---|---|---|---|
+| `package-model.sh` | 309 s | ~540 s | Ổ và CPU của VM chậm hơn khi build và push 5,4 GB |
+| Pull model trên node không có registry | 74 s (LAN) | 635 s | Tailscale chỉ ~51 Mbps |
+| Pod vLLM Ready (đã có image) | 59–81 s | ~250–318 s | Capture CUDA graph chậm |
+
+### 5.7 Chưa kiểm chứng được
+
+1. **Sức chứa 1 replica và ngưỡng KEDA:** chưa chạy `loadtest/scenarios/bench.sh capacity`. Ngưỡng `6` đang dùng là của RTX 3060.
+2. **Autoscaling theo tải thật:** chưa chạy kịch bản S1–S6 (`loadtest/scenarios/run-scenario.sh`).
+3. **EPP so với ClusterIP:** chưa chạy inference-perf.
+4. **Cold start khi đã có cache:** chưa đo lại lần thứ hai. Cache torch.compile sẽ giảm được ~25 s, nhưng capture CUDA graph thì không được cache.
+5. **Stream qua Cloudflare quick tunnel:** chưa thử với client bên ngoài.
+
+Thứ tự nên làm: (1) đo sức chứa, rồi tính lại ngưỡng; (2) thử giảm thời gian capture CUDA graph; (3) chạy S2 và S4 để kiểm tra autoscaling khi cold start dài.
+
+## 6. Kiểm tra nhanh trạng thái cụm
 
 ```bash
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
