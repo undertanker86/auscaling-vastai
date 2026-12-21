@@ -476,7 +476,7 @@ Nhận xét:
 - Mức 2,5 req/s đã đạt 99% throughput bão hòa, KV 92%. Chỉ cần nhích thêm là sập.
 - Theo bảng trên, khi trung bình 22 request đang chạy thì rate đã khoảng 2,4 req/s. Replica 2 cần 5–6 phút mới Ready, không kịp đỡ.
 
-Đề xuất **ngưỡng 10**: lấy mức an toàn 2,0 req/s (C = 1,95 × 6,99 ≈ 13,6) × 0,75 ≈ 10. Theo bảng, concurrency 10 tương ứng khoảng 1,8 req/s, còn ~25% dư trước điểm gãy để chịu tải trong lúc chờ replica 2. **Chưa áp dụng trên cụm**, ngưỡng vẫn là 6 (scale ở khoảng 1,3 req/s: an toàn nhưng sớm).
+Đề xuất **ngưỡng 10**: lấy mức an toàn 2,0 req/s (C = 1,95 × 6,99 ≈ 13,6) × 0,75 ≈ 10. Theo bảng, concurrency 10 tương ứng khoảng 1,8 req/s, còn ~25% dư trước điểm gãy để chịu tải trong lúc chờ replica 2. **Đã áp dụng** trong `autoscaling/scaledobjects/llama31-8b.yaml` (2026-12-21 12:3x UTC). Ngưỡng cũ 6 scale ở khoảng 1,3 req/s: an toàn nhưng sớm.
 
 ### 5.6 Thời gian các thao tác
 
@@ -558,18 +558,25 @@ Kiểm tra vị trí pod sau khi deploy:
 - Hệ quả khi **chỉ đứt Tailscale**: Envoy và EPP ở node-2 không gọi được vLLM, Redis hay CoreDNS ở node-1, nên **toàn bộ hệ thống ngừng phục vụ dù node-1 còn sống**.
 - Khi **node-2 tắt hẳn**: sau khoảng 5 phút (toleration `unreachable` 300 s), Kubernetes dựng lại các pod trên node-1. Trong lúc đó không phục vụ được, và URL quick tunnel đổi.
 - Kể cả khi đường vào nằm ở node-1, sau lúc đứt vẫn có khoảng ~40 s (thời gian chờ node bị đánh dấu NotReady) mà request gửi sang vLLM ở node-2 có thể lỗi.
-- Hướng sửa: ghim cloudflared, Envoy proxy (qua `EnvoyProxy.spec.provider.kubernetes.envoyDeployment.pod.nodeSelector`), EPP, Open WebUI, Grafana vào node-1 (control-plane). Node-2 chỉ chạy vLLM replica 2. **Chưa áp dụng.**
+- **Đã sửa:** ghim theo nhãn `node-role.kubernetes.io/control-plane: "true"` (không dùng tên máy, để đổi máy không phải sửa):
+  - `platform/cloudflared/cloudflared.yaml`, `serving/open-webui/tunnel.yaml`, `serving/open-webui/open-webui.yaml`, `serving/inference-pool/epp.yaml`, `platform/redis/redis.yaml`: `nodeSelector` trong pod template.
+  - `serving/gateway/gateway.yaml`: `EnvoyProxy.spec.provider.kubernetes.envoyDeployment.pod.nodeSelector`.
+  - `platform/kube-prometheus-stack/values.yaml`: `grafana.nodeSelector`.
+  - PVC của Open WebUI (local-path) nằm ở node-2 nên phải xoá và tạo lại ở node-1. Lúc đó chưa có tài khoản nào (0 user) nên không mất dữ liệu. **Nếu đã có dữ liệu thì phải sao lưu `webui.db` trước.**
+  - Sau khi apply: cloudflared, Envoy proxy, EPP, Redis, envoy-ratelimit, Open WebUI, Grafana đều ở node-1. Node-2 chỉ còn vLLM replica 2 (cùng DaemonSet hệ thống). Smoke test 4/4 PASS qua gateway và qua URL public.
+  - Lưu ý: `kubectl port-forward` mở trước lúc pod Envoy bị thay sẽ bám vào pod cũ và chết. Mở lại port-forward là được.
+  - Chưa ghim: Envoy Gateway controller, KEDA admission webhook, CoreDNS (k3s quản lý). Chúng không nằm trên đường đi của request: đứt node-2 chỉ ảnh hưởng tới việc đổi cấu hình, không ảnh hưởng tới request đang phục vụ.
 
 ### 5.10 Chưa kiểm chứng được
 
-1. **Phản ứng khi đứt mạng hoặc mất node-2:** chưa gây lỗi chủ động (xem 5.8 và 5.9).
+1. **Phản ứng khi đứt mạng hoặc mất node-2:** đường vào đã ghim về node-1, nhưng chưa gây lỗi chủ động để kiểm chứng (xem 5.8 và 5.9).
 2. **Soak nhiều giờ:** mới chạy 30 phút.
 3. **Kịch bản S3–S6:** chưa chạy (giảm replica khi hết tải, dao động quanh ngưỡng, stream dài lúc giảm replica, tắt Prometheus).
 4. **EPP so với ClusterIP:** chưa chạy inference-perf.
-5. **Ngưỡng 10:** mới là đề xuất, chưa chạy S2/S4 với ngưỡng mới.
+5. **Ngưỡng 10:** đã áp dụng, chưa chạy S2/S4 với ngưỡng mới (S2 với ngưỡng 10 sẽ giữ 15 request đồng thời).
 6. **Rút ngắn cold start:** chưa thử giảm số kích thước CUDA graph cần capture.
 
-Thứ tự nên làm: (1) ghim đường vào request về node-1; (2) gây lỗi Tailscale/node-2 trong lúc soak; (3) đổi ngưỡng 10 rồi chạy S2, S4; (4) thử rút ngắn cold start.
+Thứ tự nên làm: (1) gây lỗi Tailscale/node-2 trong lúc soak; (2) chạy S2, S4 với ngưỡng 10; (3) thử rút ngắn cold start.
 
 ## 6. Kiểm tra nhanh trạng thái cụm
 
