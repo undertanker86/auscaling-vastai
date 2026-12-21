@@ -22,6 +22,8 @@ spec:
             - tunnel
             - --no-autoupdate
             - --metrics=0.0.0.0:2000
+            # QUIC (UDP 7844) không ra được khỏi NAT của VM VastAI: dùng HTTP/2 qua TCP 443
+            - --protocol=http2
             - --url=http://open-webui.open-webui.svc.cluster.local:80
           ports:
             - { name: metrics, containerPort: 2000 }

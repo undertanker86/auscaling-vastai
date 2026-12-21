@@ -352,6 +352,7 @@ Qua Tailscale chỉ đạt khoảng **51 Mbps**, vì traffic phải đi ra NAT c
 
 ### 4.10 Quick tunnel
 
+- **QUIC không ra được khỏi NAT của VM VastAI.** Với cấu hình gốc, cloudflared dùng QUIC (UDP 7844), mọi lần kết nối đều `timeout: no recent network activity`, và pod không bao giờ Ready (readiness 503 suốt 2 giờ). URL `trycloudflare.com` vẫn được cấp và in ra log, nên **trông như đã chạy, nhưng thực ra chưa thông**. Đã sửa bằng `--protocol=http2` (TCP 443) trong `platform/cloudflared/cloudflared.yaml` và `serving/open-webui/tunnel.yaml`. Kiểm tra lại từ internet: không key thì 401, có key thì 200. Bài học: phải xem pod **Ready**, không chỉ xem log có URL.
 - URL đổi mỗi khi pod restart, và quick tunnel không cam kết uptime.
 - Quick tunnel không hỗ trợ SSE, nên stream qua URL `trycloudflare.com` có thể bị gom lại thành một cục. Muốn stream ổn định thì dùng named tunnel (cần tài khoản Cloudflare và domain), hoặc port-forward.
 
@@ -450,9 +451,32 @@ Nhận xét:
 | Weights | ~5,4 GB | 5,39 GiB |
 | KV cache | — | **5,36 GiB = 43.872 token** |
 | Số request 16k token chạy cùng lúc | — | 2,68 |
-| Mức chịu tải đạt SLO (1 replica) | 1,0 req/s, C max ≈ 8,5 | **chưa đo** |
+| Mức chịu tải đạt SLO (1 replica) | 1,0 req/s, C max ≈ 8,5 | **2,5 req/s** (bão hòa ~2,45 req/s) |
 
-KV cache 43.872 token tương đương khoảng 57 request cỡ 768 token (512 vào + 256 ra, như bài đo ở nhà). Vì vậy ở tải thông thường, giới hạn sẽ nằm ở tốc độ tính toán chứ không phải bộ nhớ. Chỉ với prompt rất dài thì trigger KV cache > 0,8 mới bật trước trigger concurrency.
+**Kết quả `bench.sh capacity`** chạy trong pod vLLM trên node-1, 2026-12-21 10:30–11:46 UTC. Gồm input 512 / output 256 token (±30%), tải Poisson, SLO TTFT ≤ 2 s và TPOT ≤ 100 ms. Kết quả lưu ở `loadtest/results/2026-12-21-capacity/` trên node-1. Cột "đang chạy" và "KV" lấy từ `kv_sampler.py`, ghi trong lúc đo.
+
+| Rate (req/s) | Goodput | TTFT p50 / p95 (ms) | TPOT p50 / p95 (ms) | E2E TB (s) | Đang chạy TB / max | Chờ TB | KV TB / max |
+|---|---|---|---|---|---|---|---|
+| 0.5 | 100% | 229 / 337 | 14 / 16 | 3,8 | 1,7 / 6 | 0 | 2% / 10% |
+| 1.0 | 100% | 233 / 341 | 16 / 20 | 4,4 | 3,7 / 10 | 0 | 5% / 16% |
+| 1.5 | 100% | 246 / 450 | 19 / 30 | 5,6 | 7,3 / 23 | 0 | 11% / 34% |
+| 2.0 | 100% | 274 / 625 | 25 / 39 | 7,0 | 12,0 / 33 | 0 | 18% / 50% |
+| 2.5 | 100% | 328 / 736 | 41 / 73 | 11,8 | 25,2 / 63 | 0 | 37% / 92% |
+| 3.0 | 12% | 14.203 / 33.787 | 104 / 111 | 40,2 | 56,8 / 72 | 31,9 | 84% / 100% |
+| 4.0 | 5% | 50.444 / 99.398 | 105 / 115 | 75,6 | 59,5 / 74 | 110,6 | 87% / 100% |
+| 5.0 | 4% | 87.691 / 172.117 | 106 / 112 | 113,0 | 60,9 / 76 | 198,9 | 90% / 100% |
+| 6.0 | 2% | 122.655 / 240.027 | 105 / 115 | 151,3 | 62,3 / 80 | 289,7 | 91% / 100% |
+
+- **Sức chứa gấp ~2,5 lần RTX 3060** (2,5 so với 1,0 req/s). Throughput tối đa khoảng 630 token/s.
+- Khi quá tải, **KV cache và tốc độ tính toán chạm trần cùng lúc**: KV 100%, TPOT ~105 ms (vượt SLO 100 ms), hàng chờ tăng mãi. Dự đoán trước đó rằng "tính toán sẽ hết trước bộ nhớ" là **sai**: ở 2,5 req/s KV đã lên 92%.
+- Điểm gãy rất gắt: từ 2,5 lên 3,0 req/s, goodput rơi từ 100% xuống 12%.
+
+**Ngưỡng KEDA.** `capacity_report.py` lấy `rate_max` = 2,5 nên ra C max ≈ 29,5 và ngưỡng **22**. Không nên dùng số này:
+
+- Mức 2,5 req/s đã đạt 99% throughput bão hòa, KV 92%. Chỉ cần nhích thêm là sập.
+- Theo bảng trên, khi trung bình 22 request đang chạy thì rate đã khoảng 2,4 req/s. Replica 2 cần 5–6 phút mới Ready, không kịp đỡ.
+
+Đề xuất **ngưỡng 10**: lấy mức an toàn 2,0 req/s (C = 1,95 × 6,99 ≈ 13,6) × 0,75 ≈ 10. Theo bảng, concurrency 10 tương ứng khoảng 1,8 req/s, còn ~25% dư trước điểm gãy để chịu tải trong lúc chờ replica 2. **Chưa áp dụng trên cụm**, ngưỡng vẫn là 6 (scale ở khoảng 1,3 req/s: an toàn nhưng sớm).
 
 ### 5.6 Thời gian các thao tác
 
@@ -462,15 +486,90 @@ KV cache 43.872 token tương đương khoảng 57 request cỡ 768 token (512 v
 | Pull model trên node không có registry | 74 s (LAN) | 635 s | Tailscale chỉ ~51 Mbps |
 | Pod vLLM Ready (đã có image) | 59–81 s | ~250–318 s | Capture CUDA graph chậm |
 
-### 5.7 Chưa kiểm chứng được
+### 5.7 Kịch bản S2: autoscaling theo tải thật
 
-1. **Sức chứa 1 replica và ngưỡng KEDA:** chưa chạy `loadtest/scenarios/bench.sh capacity`. Ngưỡng `6` đang dùng là của RTX 3060.
-2. **Autoscaling theo tải thật:** chưa chạy kịch bản S1–S6 (`loadtest/scenarios/run-scenario.sh`).
-3. **EPP so với ClusterIP:** chưa chạy inference-perf.
-4. **Cold start khi đã có cache:** chưa đo lại lần thứ hai. Cache torch.compile sẽ giảm được ~25 s, nhưng capture CUDA graph thì không được cache.
-5. **Stream qua Cloudflare quick tunnel:** chưa thử với client bên ngoài.
+`run-scenario.sh S2`: 9 request đồng thời (1,5 × ngưỡng 6) trong 10 phút, gửi qua gateway, 10:19:31–10:29:41 UTC.
 
-Thứ tự nên làm: (1) đo sức chứa, rồi tính lại ngưỡng; (2) thử giảm thời gian capture CUDA graph; (3) chạy S2 và S4 để kiểm tra autoscaling khi cold start dài.
+| | VastAI | Ở nhà |
+|---|---|---|
+| Request / lỗi | 900 / **0** | 746 / 0 |
+| TTFT p50 / p95 | 1,67 s / 2,25 s | — / 3,7 s |
+| KEDA quyết định scale | **~34 s** (10:19:31 → 10:20:05) | 46 s |
+| Pod 2 Ready sau quyết định | **~4 phút 24 s** (→ 10:24:29) | 123 s |
+| Request chia node-1 / node-2 | 676 / 230 | — |
+
+**Metric concurrency bị nhiễu khi có 2 replica.** Trong `timeline.csv`, giá trị nhảy 0 ↔ 9 ↔ 18 dù loadgen luôn giữ đúng 9 request. Phía server xử lý 906 request, nên không có nhân đôi. Nguyên nhân là ba yếu tố cộng lại:
+
+1. Loadgen closed-loop gửi theo **đợt đồng bộ**: 9 worker gửi cùng lúc, cùng độ dài, `ignore_eos`, nên kết thúc cùng lúc, mỗi đợt ~6,05 s.
+2. EPP chấm điểm cả 9 request dựa trên **cùng một bản metric**, nên dồn cả đợt vào một pod. Các đợt luân phiên giữa hai pod, nhưng lệch (75/25).
+3. Prometheus **scrape mỗi pod ở một thời điểm khác nhau**. Recording rule cộng hai mẫu lệch pha, nên ra 0 + 0 hoặc 9 + 9.
+
+Khi chỉ có 1 pod, metric đứng yên ở 9,0. Concurrency tính bằng Little's law trên counter, `sum(rate(vllm:e2e_request_latency_seconds_sum[1m]))`, cho giá trị ổn định 7–10 suốt S2. Hướng cải thiện: dùng counter-based concurrency, hoặc `avg_over_time(...[1m])` cho recording rule. Với traffic thật (thời điểm đến ngẫu nhiên, độ dài khác nhau) hiện tượng này yếu hơn nhiều.
+
+**`4500m/6` trên HPA khi pod 2 chưa Ready là số ảo.** Với `AverageValue`, HPA chia tổng cho **mọi pod của Deployment, kể cả pod chưa Ready**: 9 / 2 = 4,5, trong khi node-1 vẫn gánh cả 9. Ở đây không gây hại vì `max = 2`, nhưng nếu tăng `max` thì HPA sẽ đánh giá thấp tải trong suốt cold start.
+
+### 5.8 Soak test 30 phút (`loadtest/scenarios/soak.sh`)
+
+12 request đồng thời (closed-loop, prompt 100–800 từ, output 64–512 token ngẫu nhiên), qua gateway, 11:47–12:17 UTC. Trạng thái được ghi mỗi 10 giây. Kết quả ở `loadtest/results/2026-12-21-soak/1146/` trên node-1.
+
+| Hạng mục | Kết quả |
+|---|---|
+| Request / lỗi | **6.918 / 0**. TTFT p50 0,50 s, p95 1,31 s |
+| Pod restart thêm | **0** |
+| Node NotReady | node-1: 0/156 mẫu, node-2: 0/156 mẫu |
+| Mất ping Tailscale | **0/156**. Trung bình 1,6 ms, max 5,0 ms |
+| Thiếu replica Ready | 23/156 mẫu, **chỉ trong 5 phút đầu** (cold start khi scale 1 → 2) |
+| Pod chưa ready khác | Chỉ trong 5 phút đầu: cloudflared cũ (trước khi sửa http2), loadgen khởi động, vLLM cũ đang tắt và mới đang lên. **Từ 11:52, suốt 25 phút còn lại: không có** |
+| Sự kiện Warning | 9 `Unhealthy`: 5 là probe của pod vLLM lúc khởi động, 3 là cloudflared (cũ và mới), 1 `node-exporter` readiness timeout. 1 `FailedScheduling`: pod vLLM mới phải chờ GPU vì pod cũ trên node-2 còn đang tắt (grace 120 s) |
+
+Độ trễ theo từng 5 phút:
+
+| Phút | Request | TTFT TB / max | E2E TB | Replica Ready |
+|---|---|---|---|---|
+| 0–5 | 793 | 0,61 s / 4,70 s | 4,6 s | 1 → 2 (lên ở phút ~4,5) |
+| 5–10 | 1.237 | 0,61 s / 2,29 s | 2,9 s | 2 |
+| 10–15 | 1.235 | 0,60 s / 2,13 s | 2,9 s | 2 |
+| 15–20 | 1.215 | 0,60 s / 2,30 s | 3,0 s | 2 |
+| 20–25 | 1.223 | 0,57 s / 1,82 s | 2,9 s | 2 |
+| 25–30 | 1.215 | 0,61 s / 2,54 s | 3,0 s | 2 |
+
+Nhận xét:
+
+- **Trong 30 phút: không sập, không restart, không NotReady, không đứt Tailscale, không request lỗi.** Độ trễ ổn định suốt bài, không có dấu hiệu xấu dần theo thời gian (rò rỉ bộ nhớ, KV phân mảnh…).
+- Khi scale từ 1 lên 2 lúc đang có tải, **không request nào lỗi**, chỉ chậm hơn: E2E 4,6 s so với 2,9 s. Đó là giá của cold start ~4,5 phút.
+- Pod vLLM mới phải chờ pod cũ tắt hẳn (grace 120 s) mới có GPU. Nếu KEDA giảm rồi lại tăng ngay, thời gian chờ còn dài thêm.
+- **Giới hạn:** 30 phút chưa đủ để kết luận về độ bền nhiều giờ, và trong bài **không có lần đứt mạng nào**, nên chưa kiểm chứng được hệ thống phản ứng thế nào khi đứt. Muốn biết chắc thì chủ động gây lỗi: ví dụ chạy soak rồi `tailscale down` trên node-2 trong 60 s và 6 phút, xem request lỗi bao lâu và có tự hồi phục không.
+- Bản đầu của `soak.sh` đếm nhầm "pod chưa ready" (156/156), vì cột trạng thái pod có dấu phẩy làm lệch CSV. Đã sửa, số ở bảng trên là số đếm lại cho đúng.
+
+### 5.9 Điểm chết: đường vào của request nằm ở node-2
+
+Kiểm tra vị trí pod sau khi deploy:
+
+| Chặng | Thành phần | Node |
+|---|---|---|
+| Cửa vào internet | cloudflared (tunnel API) | node-2, đã sang node-1 sau khi redeploy để sửa http2 |
+| Gateway | Envoy proxy `envoy-llm-serving-llm-gateway-…` | **node-2** |
+| Chọn pod | EPP `llama31-8b-epp` | **node-2** |
+| Rate limit, DNS | Redis, envoy-ratelimit, CoreDNS | node-1 |
+| Giao diện | Open WebUI, Grafana | **node-2** |
+| vLLM | replica 1 / replica 2 | node-1 / node-2 |
+
+- Repo (cả bản gốc) **không ghim vị trí** cho cloudflared, Envoy, EPP, Open WebUI, Grafana. Chỉ registry và Job loadtest được ghim. Scheduler tự xếp, và lần này nhiều thành phần rơi vào node-2.
+- Hệ quả khi **chỉ đứt Tailscale**: Envoy và EPP ở node-2 không gọi được vLLM, Redis hay CoreDNS ở node-1, nên **toàn bộ hệ thống ngừng phục vụ dù node-1 còn sống**.
+- Khi **node-2 tắt hẳn**: sau khoảng 5 phút (toleration `unreachable` 300 s), Kubernetes dựng lại các pod trên node-1. Trong lúc đó không phục vụ được, và URL quick tunnel đổi.
+- Kể cả khi đường vào nằm ở node-1, sau lúc đứt vẫn có khoảng ~40 s (thời gian chờ node bị đánh dấu NotReady) mà request gửi sang vLLM ở node-2 có thể lỗi.
+- Hướng sửa: ghim cloudflared, Envoy proxy (qua `EnvoyProxy.spec.provider.kubernetes.envoyDeployment.pod.nodeSelector`), EPP, Open WebUI, Grafana vào node-1 (control-plane). Node-2 chỉ chạy vLLM replica 2. **Chưa áp dụng.**
+
+### 5.10 Chưa kiểm chứng được
+
+1. **Phản ứng khi đứt mạng hoặc mất node-2:** chưa gây lỗi chủ động (xem 5.8 và 5.9).
+2. **Soak nhiều giờ:** mới chạy 30 phút.
+3. **Kịch bản S3–S6:** chưa chạy (giảm replica khi hết tải, dao động quanh ngưỡng, stream dài lúc giảm replica, tắt Prometheus).
+4. **EPP so với ClusterIP:** chưa chạy inference-perf.
+5. **Ngưỡng 10:** mới là đề xuất, chưa chạy S2/S4 với ngưỡng mới.
+6. **Rút ngắn cold start:** chưa thử giảm số kích thước CUDA graph cần capture.
+
+Thứ tự nên làm: (1) ghim đường vào request về node-1; (2) gây lỗi Tailscale/node-2 trong lúc soak; (3) đổi ngưỡng 10 rồi chạy S2, S4; (4) thử rút ngắn cold start.
 
 ## 6. Kiểm tra nhanh trạng thái cụm
 

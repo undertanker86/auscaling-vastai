@@ -27,6 +27,8 @@ spec:
             - tunnel
             - --no-autoupdate
             - --metrics=0.0.0.0:2000
+            # QUIC (UDP 7844) không ra được khỏi NAT của VM VastAI: dùng HTTP/2 qua TCP 443
+            - --protocol=http2
             # Chỉ trỏ tới gateway, không bao giờ trỏ thẳng vLLM
             - --url=http://llm-gateway-envoy.envoy-gateway-system.svc.cluster.local:80
           ports:
