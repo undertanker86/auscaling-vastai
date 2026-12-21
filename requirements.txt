@@ -1,0 +1,6 @@
+openai==3.35.1
+
+# compare.py chế độ "hf" (cần GPU NVIDIA + CUDA), pin theo image vllm/vllm-openai:v0.31.0
+torch==2.13.0
+transformers==5.17.0
+accelerate==1.15.0

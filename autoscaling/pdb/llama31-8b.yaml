@@ -1,0 +1,13 @@
+# Giữ ít nhất 1 pod khi drain node; chỉ có 1 replica thì scale lên 2 trước khi bảo trì
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: llama31-8b
+  labels:
+    model: llama31-8b
+    app.kubernetes.io/part-of: llm-serving
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      serving.kserve.io/inferenceservice: llama31-8b

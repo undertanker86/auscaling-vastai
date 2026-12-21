@@ -1,0 +1,9 @@
+# Copy vào /etc/rancher/k3s/config.yaml trước khi cài k3s (install-k3s.sh tự làm việc này)
+write-kubeconfig-mode: "0644"
+disable:
+  - traefik # dùng Envoy Gateway
+# k3s tự phát hiện nvidia-container-runtime; đặt làm mặc định để pod GPU không cần runtimeClassName
+default-runtime: nvidia
+# VastAI: 2 VM nằm sau NAT QEMU (cùng IP 10.0.2.15), chỉ gọi được nhau qua Tailscale.
+# Flannel phải gửi traffic giữa pod qua tailscale0; node-ip = IP Tailscale (truyền NODE_IP cho install-k3s.sh)
+flannel-iface: tailscale0
